@@ -33,8 +33,11 @@ with tempfile.TemporaryDirectory(dir=output.parent) as temp:
     for directory in (mac,helpers,resources):
         directory.mkdir(parents=True)
     worker = helpers / 'worker'
+    metadata = subprocess.check_output(
+        ['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], cwd=tree
+    )
+    target = Path(json.loads(metadata)['target_directory'])
     run('cargo', 'build', '--release', '--locked', cwd=tree)
-    target = Path(os.environ.get('CARGO_TARGET_DIR', tree/'target'))
     shutil.copy2(target/'release/railway', worker)
     run('clang++','-std=c++17','-fobjc-arc','-framework','Foundation','-framework','Security',
         f'-DTOOL="{tool}"',f'-DBUNDLE="{name}"','-D'+tool.upper(),src/'launcher.mm','-o',mac/tool)
