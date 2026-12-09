@@ -146,9 +146,8 @@ impl From<queries::changelog_entry::ChangelogEntryChangelogEntry> for ChangelogE
 }
 
 pub async fn command(args: Args) -> Result<()> {
-    let configs = Configs::new()?;
     let client = GQLClient::new_public()?;
-    let backboard = configs.get_backboard();
+    let backboard = Configs::public_backboard();
 
     match args.command {
         None => {
@@ -367,6 +366,13 @@ mod tests {
     use super::*;
     use crate::testkit::MockBackboard;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn changelog_validates_search_without_a_credential_channel() {
+        let args = Args::try_parse_from(["changelog", "search", " "]).unwrap();
+        let error = command(args).await.unwrap_err();
+        assert_eq!(error.to_string(), "Search query cannot be empty.");
+    }
 
     #[test]
     fn normalizes_and_validates_query() {

@@ -393,6 +393,10 @@ impl Configs {
     }
 
     pub fn get_host(&self) -> &'static str {
+        Self::environment_host()
+    }
+
+    fn environment_host() -> &'static str {
         match Self::get_environment_id() {
             Environment::Production => "railway.com",
             Environment::Staging => "railway-staging.com",
@@ -401,10 +405,17 @@ impl Configs {
     }
 
     pub fn get_backboard(&self) -> String {
-        if let Some(url) = &self.backboard_url_override {
-            return url.clone();
-        }
-        format!("https://backboard.{}/graphql/v2", self.get_host())
+        self.backboard_url_override
+            .clone()
+            .unwrap_or_else(Self::default_backboard)
+    }
+
+    pub fn public_backboard() -> String {
+        Self::backboard_url_override_from_env().unwrap_or_else(Self::default_backboard)
+    }
+
+    fn default_backboard() -> String {
+        format!("https://backboard.{}/graphql/v2", Self::environment_host())
     }
 
     /// SSH relay host and non-default port for the current environment.

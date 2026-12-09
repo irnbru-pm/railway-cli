@@ -2451,6 +2451,10 @@ async fn post_telemetry_body(client: &reqwest::Client, url: String, body: Value)
 }
 
 pub async fn send(event: CliTrackEvent) {
+    // The public changelog must never prompt for credentials just to send telemetry.
+    if event.command == "changelog" {
+        return;
+    }
     send_with_caller_override(event, None).await;
 }
 
