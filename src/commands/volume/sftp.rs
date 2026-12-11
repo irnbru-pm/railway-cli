@@ -169,6 +169,34 @@ async fn reject_symlinked_destination(path: &Path) -> Result<()> {
     }
 }
 
+/// Creates (or reuses) the local folder a directory download writes into.
+async fn prepare_download_root(
+    local_path: &Path,
+    overwrite_policy: &LocalOverwritePolicy,
+) -> Result<()> {
+    reject_symlinked_destination(local_path).await?;
+
+    let local_path_exists = tokio::fs::try_exists(local_path).await.with_context(|| {
+        format!(
+            "Failed to check if local path {} exists",
+            local_path.display()
+        )
+    })?;
+
+    if local_path_exists && !local_path.is_dir() {
+        if !overwrite_policy.allows(local_path) {
+            return Err(VolumeSftpError::LocalPathExists(local_path.to_path_buf()).into());
+        }
+        tokio::fs::remove_file(local_path)
+            .await
+            .with_context(|| format!("Failed to remove local file {}", local_path.display()))?;
+    }
+
+    tokio::fs::create_dir_all(local_path)
+        .await
+        .with_context(|| format!("Failed to create local directory {}", local_path.display()))
+}
+
 /// Accepts a server-supplied directory entry name only if it is a single
 /// ordinary path component, so joining it onto a local directory cannot escape
 /// that directory. Rejects `.` / `..`, anything containing a separator (`/` on
@@ -214,7 +242,7 @@ impl russh::client::Handler for VolumeSftpHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         // Trust on first use, matching the `StrictHostKeyChecking=accept-new`
         // policy the native `railway ssh` path already uses: record the relay's
@@ -222,13 +250,15 @@ impl russh::client::Handler for VolumeSftpHandler {
         // unconditional `Ok(true)` here would mean anything that can answer on
         // the relay's address receives the SFTP session, including the file
         // contents and the credentials embedded in them.
-        match russh::keys::check_known_hosts(self.relay_host, self.relay_port, server_public_key) {
+        // A certificate is checked by the key it certifies. The relay presents a raw key.
+        let server_public_key = server_public_key.public_key();
+        match russh::keys::check_known_hosts(self.relay_host, self.relay_port, &server_public_key) {
             Ok(true) => Ok(true),
             Ok(false) => {
                 russh::keys::known_hosts::learn_known_hosts(
                     self.relay_host,
                     self.relay_port,
-                    server_public_key,
+                    &server_public_key,
                 )
                 .with_context(|| {
                     format!("Failed to record the host key for {}", self.relay_host)
@@ -651,27 +681,7 @@ impl VolumeSftp {
         overwrite_policy: &LocalOverwritePolicy,
         progress: Option<VolumeTransferProgressCallback>,
     ) -> Result<()> {
-        let local_path_exists = tokio::fs::try_exists(local_path).await.with_context(|| {
-            format!(
-                "Failed to check if local path {} exists",
-                local_path.display()
-            )
-        })?;
-
-        if local_path_exists && !local_path.is_dir() {
-            if !overwrite_policy.allows(local_path) {
-                return Err(VolumeSftpError::LocalPathExists(local_path.to_path_buf()).into());
-            }
-            tokio::fs::remove_file(local_path)
-                .await
-                .with_context(|| format!("Failed to remove local file {}", local_path.display()))?;
-        }
-
-        tokio::fs::create_dir_all(local_path)
-            .await
-            .with_context(|| {
-                format!("Failed to create local directory {}", local_path.display())
-            })?;
+        prepare_download_root(local_path, overwrite_policy).await?;
 
         let mut pending = vec![(remote_path.to_string(), local_path.to_path_buf())];
         let mut files = Vec::new();
@@ -1158,6 +1168,23 @@ mod tests {
         assert!(reject_symlinked_destination(&link).await.is_err());
         // The link is refused, not followed — the target is untouched.
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "baseline");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn folder_download_refuses_a_linked_root() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.path().join("export");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let policy = LocalOverwritePolicy::from_bool(false);
+        assert!(prepare_download_root(&link, &policy).await.is_err());
+
+        let fresh = root.path().join("fresh");
+        prepare_download_root(&fresh, &policy).await.unwrap();
+        assert!(fresh.is_dir());
     }
 
     #[tokio::test]

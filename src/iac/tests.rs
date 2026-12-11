@@ -282,6 +282,55 @@ fn generated_secret_still_plans_a_set_when_missing_or_rotated() {
     assert!(result.changes.is_empty(), "{:?}", result.changes);
 }
 
+#[test]
+fn sdk_wrapped_generated_secret_does_not_plan_a_change_when_the_variable_exists() {
+    let desired = graph_from(vec![service(
+        "api",
+        json!({
+            "variables": {
+                "SESSION_SECRET": {
+                    "type": "raw",
+                    "value": { "generator": "secret(32)", "isSealed": true }
+                }
+            }
+        }),
+    )]);
+    for current_variable in [
+        json!({ "type": "preserve", "generator": "secret(32)" }),
+        json!({ "type": "preserve" }),
+        json!({ "type": "literal", "value": "handmade" }),
+    ] {
+        let current = graph_from(vec![service(
+            "api",
+            json!({ "variables": { "SESSION_SECRET": current_variable } }),
+        )]);
+        let result = diff(&current, &desired);
+        assert!(result.changes.is_empty(), "{:?}", result.changes);
+    }
+
+    let current = graph_from(vec![service(
+        "api",
+        json!({ "variables": { "SESSION_SECRET": { "type": "preserve", "generator": "secret(32)" } } }),
+    )]);
+    let rotated = graph_from(vec![service(
+        "api",
+        json!({
+            "variables": {
+                "SESSION_SECRET": {
+                    "type": "raw",
+                    "value": { "generator": "secret(32)", "rotate": "2026-12" }
+                }
+            }
+        }),
+    )]);
+    let result = diff(&current, &rotated);
+    assert_eq!(kinds(&result), vec!["variable.set".to_string()]);
+
+    let missing = graph_from(vec![service("api", json!({}))]);
+    let result = diff(&missing, &desired);
+    assert_eq!(kinds(&result), vec!["variable.set".to_string()]);
+}
+
 fn kinds(change_set: &super::change_set::ChangeSet) -> Vec<String> {
     change_set
         .changes
@@ -385,6 +434,74 @@ fn null_build_command_clears_and_omission_does_not() {
         "{:?}",
         diff(&cleared, &still_null).changes
     );
+}
+
+#[test]
+fn cleared_build_command_does_not_replan() {
+    let live = env_config(json!({
+        "services": { "backend": { "source": { "repo": "acme/backend" } } }
+    }));
+    let desired = graph_from(vec![service(
+        "backend",
+        json!({ "source": github("acme/backend"), "build": { "buildCommand": null } }),
+    )]);
+    let change_set = diff(&live, &desired);
+    assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
+
+    // A builder the file never mentions does not keep the clear planned.
+    let live = env_config(json!({
+        "services": { "backend": {
+            "source": { "repo": "acme/backend" },
+            "build": { "builder": "NIXPACKS" }
+        } }
+    }));
+    let change_set = diff(&live, &desired);
+    assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
+}
+
+#[test]
+fn image_service_leaves_an_omitted_stale_builder() {
+    let live = env_config(json!({
+        "services": { "imgproxy": {
+            "source": { "image": "ghcr.io/imgproxy/imgproxy:v4" },
+            "build": { "builder": "NIXPACKS", "dockerfilePath": "docker/Dockerfile" }
+        } }
+    }));
+    let desired = graph_from(vec![service(
+        "imgproxy",
+        json!({ "source": image("ghcr.io/imgproxy/imgproxy:v4") }),
+    )]);
+    let change_set = diff(&live, &desired);
+    assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
+}
+
+#[test]
+fn null_builder_and_dockerfile_path_clear_and_converge() {
+    let live = env_config(json!({
+        "services": { "imgproxy": {
+            "source": { "image": "ghcr.io/imgproxy/imgproxy:v4" },
+            "build": { "builder": "NIXPACKS", "dockerfilePath": "docker/Dockerfile" }
+        } }
+    }));
+    let desired = graph_from(vec![service(
+        "imgproxy",
+        json!({
+            "source": image("ghcr.io/imgproxy/imgproxy:v4"),
+            "build": { "builder": null, "dockerfilePath": null }
+        }),
+    )]);
+    let change_set = diff(&live, &desired);
+    assert_eq!(change_set.changes.len(), 1, "{:?}", change_set.changes);
+    assert_eq!(change_set.changes[0]["field"], "build");
+    assert!(change_set.changes[0]["after"]["builder"].is_null());
+    assert!(change_set.changes[0]["after"]["dockerfilePath"].is_null());
+
+    // Railway resets a null builder to RAILPACK, which it does not serialize.
+    let applied = env_config(json!({
+        "services": { "imgproxy": { "source": { "image": "ghcr.io/imgproxy/imgproxy:v4" } } }
+    }));
+    let change_set = diff(&applied, &desired);
+    assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
 }
 
 #[test]
@@ -503,6 +620,59 @@ fn limit_display_fields_and_unmentioned_disk_do_not_plan() {
         "{:?}",
         change_set.changes
     );
+}
+
+#[test]
+fn single_replica_region_move_is_planned_and_settles() {
+    let current = graph_from(vec![service(
+        "web",
+        json!({ "deploy": {
+        "multiRegionConfig": { "us-east4": { "numReplicas": 1 } }
+    } }),
+    )]);
+    let desired = graph_from(vec![service(
+        "web",
+        json!({ "deploy": {
+        "multiRegionConfig": { "europe-west4": { "numReplicas": 1 } }
+    } }),
+    )]);
+    let change_set = diff(&current, &desired);
+    assert_eq!(change_set.changes.len(), 1);
+    let change = &change_set.changes[0];
+    assert_eq!(change["field"], "deploy");
+    assert_eq!(
+        change["after"]["multiRegionConfig"],
+        json!({
+            "europe-west4": { "numReplicas": 1 }
+        })
+    );
+    let details = change["details"].to_string();
+    assert!(details.contains("us-east4"), "{details}");
+    assert!(details.contains("europe-west4"), "{details}");
+    assert!(diff(&desired, &desired).changes.is_empty());
+    let current_with_null_default = graph_from(vec![service(
+        "web",
+        json!({ "deploy": { "multiRegionConfig": {
+            "europe-west4": { "numReplicas": 1, "stackerAssignment": null }
+        } } }),
+    )]);
+    assert!(
+        diff(&current_with_null_default, &desired)
+            .changes
+            .is_empty()
+    );
+}
+
+#[test]
+fn omitted_single_replica_region_remains_a_default() {
+    let current = graph_from(vec![service(
+        "web",
+        json!({ "deploy": {
+        "multiRegionConfig": { "us-east4": { "numReplicas": 1 } }
+    } }),
+    )]);
+    let desired = graph_from(vec![service("web", json!({}))]);
+    assert!(diff(&current, &desired).changes.is_empty());
 }
 
 #[test]
@@ -718,6 +888,18 @@ fn custom_domain_registration_is_diagnosed() {
             .iter()
             .any(|d| d.message.contains("not supported"))
     );
+}
+
+#[test]
+fn removed_custom_domain_is_not_diagnosed() {
+    let current = env_config(json!({ "services": {} }));
+    let desired = graph_from(vec![service(
+        "web",
+        json!({ "networking": { "customDomains": { "app.example.com": null } } }),
+    )]);
+    let result = diff(&current, &desired);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert!(result.changes.iter().all(|c| c["kind"] != "domain.create"));
 }
 
 #[test]
@@ -1038,6 +1220,86 @@ fn round_tripped_config_plans_no_changes() {
         },
     );
     assert!(diff(&current, &desired).changes.is_empty());
+}
+
+#[test]
+fn pulled_reference_variable_plans_no_changes() {
+    let current = env_config(json!({
+        "services": { "web": {
+            "source": { "image": "ghcr.io/acme/web:1" },
+            "variables": {
+                "DATABASE_URL": { "value": "${{Postgres.DATABASE_URL}}" },
+                "API_URL": { "value": "https://${{api.RAILWAY_PRIVATE_DOMAIN}}:${{api.PORT}}" }
+            }
+        } }
+    }));
+    let desired = graph_from(vec![service(
+        "web",
+        json!({
+            "source": image("ghcr.io/acme/web:1"),
+            "variables": {
+                "DATABASE_URL": { "type": "literal", "value": "${{Postgres.DATABASE_URL}}" },
+                "API_URL": { "type": "literal", "value": "https://${{api.RAILWAY_PRIVATE_DOMAIN}}:${{api.PORT}}" }
+            }
+        }),
+    )]);
+    let change_set = diff(&current, &desired);
+    assert!(change_set.changes.is_empty(), "{:?}", change_set.changes);
+}
+
+#[test]
+fn variable_details_hide_unread_values_and_show_references() {
+    let masked = env_config(json!({
+        "services": { "worker": {
+            "source": { "image": "ghcr.io/acme/worker:1" },
+            "variables": { "LOG_LEVEL": { "value": null }, "DATABASE_URL": { "value": null } }
+        } }
+    }));
+    let desired = graph_from(vec![service(
+        "worker",
+        json!({
+            "source": image("ghcr.io/acme/worker:1"),
+            "variables": {
+                "LOG_LEVEL": { "type": "literal", "value": "debug" },
+                "DATABASE_URL": { "type": "literal", "value": "${{Postgres.DATABASE_URL}}" }
+            }
+        }),
+    )]);
+    let details = |change_set: &super::change_set::ChangeSet, key: &str| {
+        change_set
+            .changes
+            .iter()
+            .find(|change| change["variable"] == key)
+            .unwrap()["details"][0]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let change_set = diff(&masked, &desired);
+    assert_eq!(
+        details(&change_set, "LOG_LEVEL"),
+        "worker.LOG_LEVEL («hidden» → «hidden»)"
+    );
+    assert_eq!(
+        details(&change_set, "DATABASE_URL"),
+        "worker.DATABASE_URL («hidden» → \"${{Postgres.DATABASE_URL}}\")"
+    );
+
+    let decrypted = env_config(json!({
+        "services": { "worker": {
+            "source": { "image": "ghcr.io/acme/worker:1" },
+            "variables": {
+                "LOG_LEVEL": { "value": "debug" },
+                "DATABASE_URL": { "value": "${{Postgres2.DATABASE_URL}}" }
+            }
+        } }
+    }));
+    let change_set = diff(&decrypted, &desired);
+    assert_eq!(change_set.changes.len(), 1, "{:?}", change_set.changes);
+    assert_eq!(
+        details(&change_set, "DATABASE_URL"),
+        "worker.DATABASE_URL (\"${{Postgres2.DATABASE_URL}}\" → \"${{Postgres.DATABASE_URL}}\")"
+    );
 }
 
 #[test]
@@ -1425,7 +1687,192 @@ fn warns_instead_of_deleting_mounted_volume() {
         result
             .diagnostics
             .iter()
-            .any(|d| d.message.contains("never deleted"))
+            .any(|d| d.path == "resources.volume.data" && d.message.contains("mounted by"))
+    );
+}
+
+/// A pulled project: two databases, a service, and each database's volume.
+fn database_volume_project() -> super::graph::RailwayGraph {
+    environment_config_to_graph(
+        &json!({
+            "services": {
+                "pg-id": {
+                    "source": { "image": "ghcr.io/railwayapp-templates/postgres-ssl:18" },
+                    "deploy": { "requiredMountPath": "/var/lib/postgresql/data" },
+                    "volumeMounts": { "vol-pg": { "mountPath": "/var/lib/postgresql/data" } }
+                },
+                "redis-id": {
+                    "source": { "image": "railwayapp/redis:8.2" },
+                    "deploy": { "requiredMountPath": "/bitnami" },
+                    "volumeMounts": { "vol-redis": { "mountPath": "/bitnami" } }
+                },
+                "web-id": { "source": { "image": "ghcr.io/acme/api:1.2.3" } }
+            },
+            "volumes": {
+                "vol-pg": { "sizeMB": 50000, "region": "us-west2" },
+                "vol-redis": { "sizeMB": 50000, "region": "us-west2" }
+            }
+        }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            service_names_by_id: super::compiler::map_from_str(&[
+                ("pg-id", "Postgres"),
+                ("redis-id", "Redis"),
+                ("web-id", "web"),
+            ]),
+            volume_names_by_id: super::compiler::map_from_str(&[
+                ("vol-pg", "postgres-volume"),
+                ("vol-redis", "redis-volume"),
+            ]),
+            template_service_ids_by_id: super::compiler::map_from_str(&[
+                ("pg-id", "tpl-postgres"),
+                ("redis-id", "tpl-redis"),
+            ]),
+            ..Default::default()
+        },
+    )
+}
+
+fn deletes(result: &super::change_set::ChangeSet) -> Vec<String> {
+    result
+        .changes
+        .iter()
+        .filter(|change| change["kind"] == "resource.delete")
+        .map(|change| change["address"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+#[test]
+fn removing_a_database_and_its_volume_deletes_both_once() {
+    let current = database_volume_project();
+    let web = service("web", json!({ "source": image("ghcr.io/acme/api:1.2.3") }));
+    let desired = graph_from(vec![
+        postgres("Postgres", None),
+        web.clone(),
+        volume(
+            "postgres-volume",
+            json!({ "sizeMB": 50000, "region": "us-west2" }),
+        ),
+    ]);
+    let result = diff(&current, &desired);
+    assert_eq!(
+        deletes(&result),
+        vec!["database.Redis", "volume.redis-volume"],
+        "{:?}",
+        result.changes
+    );
+    let volume_delete = result
+        .changes
+        .iter()
+        .find(|change| change["address"] == "volume.redis-volume")
+        .unwrap();
+    assert_eq!(volume_delete["severity"], "destructive");
+    assert_eq!(volume_delete["previous"]["type"], "volume");
+    assert!(render_change_set(&result).contains("- Delete volume redis-volume"));
+
+    // Same result when the file never declared the volumes separately.
+    let result = diff(&current, &graph_from(vec![postgres("Postgres", None), web]));
+    assert_eq!(
+        deletes(&result),
+        vec!["database.Redis", "volume.redis-volume"]
+    );
+}
+
+#[test]
+fn declared_database_owns_its_undeclared_volume() {
+    let current = database_volume_project();
+    let desired = graph_from(vec![
+        postgres("Postgres", None),
+        redis("Redis"),
+        service("web", json!({ "source": image("ghcr.io/acme/api:1.2.3") })),
+    ]);
+    let result = diff(&current, &desired);
+    assert!(deletes(&result).is_empty(), "{:?}", result.changes);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+}
+
+#[test]
+fn volume_declared_without_its_database_is_kept() {
+    let current = database_volume_project();
+    let desired = graph_from(vec![
+        postgres("Postgres", None),
+        service("web", json!({ "source": image("ghcr.io/acme/api:1.2.3") })),
+        volume(
+            "redis-volume",
+            json!({ "sizeMB": 50000, "region": "us-west2" }),
+        ),
+    ]);
+    assert_eq!(deletes(&diff(&current, &desired)), vec!["database.Redis"]);
+}
+
+#[test]
+fn detached_undeclared_volume_is_deleted() {
+    let current = environment_config_to_graph(
+        &json!({
+            "services": { "web": { "source": { "image": "ghcr.io/acme/api:1.2.3" } } },
+            "volumes": { "vol-1": { "sizeMB": 50000, "region": "us-west2" } }
+        }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            volume_names_by_id: super::compiler::map_from_str(&[("vol-1", "orphan")]),
+            ..Default::default()
+        },
+    );
+    let desired = graph_from(vec![service(
+        "web",
+        json!({ "source": image("ghcr.io/acme/api:1.2.3") }),
+    )]);
+    let result = diff(&current, &desired);
+    assert_eq!(deletes(&result), vec!["volume.orphan"]);
+    assert_ne!(render_change_set(&result), "No changes.");
+    assert!(render_change_set(&result).contains("- Delete volume orphan"));
+}
+
+#[test]
+fn pull_renders_a_database_volume_only_on_the_database() {
+    let graph = super::compiler::without_database_volumes(database_volume_project());
+    let addresses: Vec<String> = graph
+        .resources
+        .iter()
+        .map(super::graph::resource_addr)
+        .collect();
+    assert!(
+        !addresses
+            .iter()
+            .any(|address| address.starts_with("volume."))
+    );
+    let redis = graph
+        .resources
+        .iter()
+        .find(|resource| resource["address"] == "database.Redis")
+        .unwrap();
+    assert_eq!(redis["volume"]["sizeMB"], 50000);
+}
+
+#[test]
+fn warns_instead_of_deleting_undeclared_bucket() {
+    let current = environment_config_to_graph(
+        &json!({
+            "services": { "web": { "source": { "image": "ghcr.io/acme/api:1.2.3" } } },
+            "buckets": { "bkt-1": { "region": "sjc" } }
+        }),
+        &EnvironmentConfigToGraphOptions {
+            project_name: Some("app".into()),
+            bucket_names_by_id: super::compiler::map_from_str(&[("bkt-1", "files")]),
+            ..Default::default()
+        },
+    );
+    let desired = graph_from(vec![service(
+        "web",
+        json!({ "source": image("ghcr.io/acme/api:1.2.3") }),
+    )]);
+    let result = diff(&current, &desired);
+    assert!(!kinds(&result).contains(&"resource.delete".to_string()));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.path == "resources.bucket.files" && d.message.contains("never deleted"))
     );
 }
 
@@ -2866,6 +3313,52 @@ fn branchless_desired_source_does_not_change_a_remote_branch() {
     assert!(diff(&current, &desired).changes.is_empty());
 }
 
+const PINNED_IMAGE: &str =
+    "ghcr.io/acme/api@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn omitted_service_source_does_not_clear_a_remote_image() {
+    let current = env_config(json!({
+        "services": { "web": { "source": { "image": PINNED_IMAGE } } }
+    }));
+    let desired = graph_from(vec![service("web", json!({}))]);
+    let changes = diff(&current, &desired).changes;
+    assert!(
+        !changes.iter().any(|change| change["field"] == "source"),
+        "{changes:#?}"
+    );
+}
+
+#[test]
+fn omitted_service_source_keeps_registry_credentials() {
+    let current = env_config(json!({
+        "services": { "web": {
+            "source": { "image": PINNED_IMAGE },
+            "deploy": { "registryCredentials": { "username": "*****", "password": "*****" } }
+        } }
+    }));
+    let desired = graph_from(vec![service("web", json!({}))]);
+    let changes = diff(&current, &desired).changes;
+    assert!(changes.is_empty(), "{changes:#?}");
+}
+
+#[test]
+fn declared_service_image_change_is_still_planned() {
+    let current = env_config(json!({
+        "services": { "web": { "source": { "image": PINNED_IMAGE } } }
+    }));
+    let desired = graph_from(vec![service(
+        "web",
+        json!({ "source": image("ghcr.io/acme/api:2") }),
+    )]);
+    let change = diff(&current, &desired)
+        .changes
+        .into_iter()
+        .find(|change| change["field"] == "source")
+        .unwrap();
+    assert_eq!(change["after"]["image"], "ghcr.io/acme/api:2");
+}
+
 #[test]
 fn branchless_source_change_omits_the_branch_key() {
     let current = graph_from(vec![service(
@@ -3209,4 +3702,189 @@ fn pre_deploy_timeout_round_trips_through_plan_and_apply() {
         config["services"]["web"]["deploy"]["preDeployTimeoutSeconds"],
         json!(600)
     );
+}
+
+#[test]
+fn reference_tag_quotes_names_like_the_dashboard() {
+    use super::graph::reference_tag;
+    assert_eq!(reference_tag("Redis", "REDIS_URL"), "${{Redis.REDIS_URL}}");
+    assert_eq!(
+        reference_tag("Bree -  Redis", "REDIS_URL"),
+        "${{\"Bree -  Redis\".REDIS_URL}}"
+    );
+    assert_eq!(reference_tag("api.v2", "PORT"), "${{\"api.v2\".PORT}}");
+}
+
+#[test]
+fn typed_reference_to_a_spaced_name_matches_the_stored_quoted_reference() {
+    let current = env_config(json!({
+        "services": {
+            "App Database": {},
+            "Main App": { "variables": {
+                "DATABASE_URL": { "value": "${{\"App Database\".DATABASE_URL}}" }
+            } }
+        }
+    }));
+    let desired = graph_from(vec![
+        service("App Database", json!({})),
+        service(
+            "Main App",
+            json!({ "variables": { "DATABASE_URL": {
+                "type": "reference",
+                "resource": "service.App Database",
+                "output": "DATABASE_URL"
+            } } }),
+        ),
+    ]);
+    let changes = diff(&current, &desired).changes;
+    assert!(
+        !changes
+            .iter()
+            .any(|change| change["kind"] == "variable.set"),
+        "{changes:#?}"
+    );
+}
+
+/// Plan the way the engine does: diff against live, then add overrides for staged entries.
+fn plan_with_staged(
+    live: &Value,
+    staged: &Value,
+    desired: &super::graph::RailwayGraph,
+) -> super::change_set::ChangeSet {
+    let options = EnvironmentConfigToGraphOptions {
+        project_name: Some("app".into()),
+        service_names_by_id: super::compiler::map_from_str(&[("worker-id", "worker")]),
+        ..Default::default()
+    };
+    let current = environment_config_to_graph(live, &options);
+    let staged_graph =
+        environment_config_to_graph(&super::compiler::overlay_staged(live, staged), &options);
+    let mut result = diff(&current, desired);
+    let overrides = super::change_set::staged_overrides(
+        &diff(&staged_graph, desired),
+        &super::compiler::staged_entries(staged, &options.service_names_by_id),
+        &current,
+    );
+    super::change_set::add_staged_overrides(&mut result.changes, &overrides);
+    result
+}
+
+fn live_worker() -> Value {
+    json!({
+        "services": {
+            "worker-id": {
+                "source": { "image": "ghcr.io/acme/worker:1" },
+                "deploy": { "numReplicas": 1 },
+                "variables": { "LOG_LEVEL": { "value": "info" } }
+            }
+        }
+    })
+}
+
+fn worker(variables: Value, deploy: Value) -> Value {
+    service(
+        "worker",
+        json!({
+            "source": image("ghcr.io/acme/worker:1"),
+            "deploy": deploy,
+            "variables": variables,
+        }),
+    )
+}
+
+fn info() -> Value {
+    json!({ "LOG_LEVEL": { "type": "literal", "value": "info" } })
+}
+
+#[test]
+fn plan_replaces_a_stale_staged_variable_the_file_reverted() {
+    let staged = json!({
+        "services": { "worker-id": { "variables": { "LOG_LEVEL": { "value": "debug" } } } }
+    });
+    let desired = graph_from(vec![worker(
+        info(),
+        json!({ "numReplicas": 2, "restartPolicyMaxRetries": 5 }),
+    )]);
+    let result = plan_with_staged(&live_worker(), &staged, &desired);
+    let log_level = result
+        .changes
+        .iter()
+        .find(|change| change["variable"] == "LOG_LEVEL")
+        .expect("staged LOG_LEVEL must be planned");
+    assert_eq!(log_level["kind"], "variable.set");
+    assert_eq!(log_level["after"]["value"], "info");
+    assert_eq!(log_level["before"]["value"], "debug");
+    let rendered = render_change_set(&result);
+    assert!(
+        rendered.contains("~ Update variable worker.LOG_LEVEL (replaces staged change)"),
+        "{rendered}"
+    );
+    assert!(
+        result
+            .changes
+            .iter()
+            .any(|change| change["field"] == "deploy"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn staged_change_matching_the_file_needs_no_override() {
+    let staged = json!({
+        "services": { "worker-id": { "variables": { "LOG_LEVEL": { "value": "debug" } } } }
+    });
+    let desired = graph_from(vec![worker(
+        json!({ "LOG_LEVEL": { "type": "literal", "value": "debug" } }),
+        json!({ "numReplicas": 1 }),
+    )]);
+    let result = plan_with_staged(&live_worker(), &staged, &desired);
+    assert!(
+        !render_change_set(&result).contains("staged"),
+        "{:?}",
+        result.changes
+    );
+}
+
+#[test]
+fn staged_entries_the_file_does_not_own_are_left_alone() {
+    let staged = json!({
+        "services": { "worker-id": { "variables": { "LOG_LEVEL": { "value": "debug" } } } }
+    });
+    let desired = graph_from(vec![worker(
+        json!({ "LOG_LEVEL": { "type": "preserve" } }),
+        json!({ "numReplicas": 1 }),
+    )]);
+    let result = plan_with_staged(&live_worker(), &staged, &desired);
+    assert!(result.changes.is_empty(), "{:?}", result.changes);
+}
+
+#[test]
+fn staged_variable_missing_from_the_file_is_dropped_safely() {
+    let staged = json!({
+        "services": { "worker-id": { "variables": { "DEBUG_SQL": { "value": "1" } } } }
+    });
+    let desired = graph_from(vec![worker(info(), json!({ "numReplicas": 1 }))]);
+    let result = plan_with_staged(&live_worker(), &staged, &desired);
+    let dropped = result
+        .changes
+        .iter()
+        .find(|change| change["variable"] == "DEBUG_SQL")
+        .expect("staged-only variable must be planned");
+    assert_eq!(dropped["kind"], "variable.delete");
+    assert_eq!(dropped["severity"], "safe");
+    assert_eq!(dropped["summary"], "Drop staged variable worker.DEBUG_SQL");
+}
+
+#[test]
+fn staged_overlay_removes_null_entries() {
+    let merged = super::compiler::overlay_staged(
+        &live_worker(),
+        &json!({ "services": { "worker-id": { "variables": { "LOG_LEVEL": null } } } }),
+    );
+    assert!(
+        merged["services"]["worker-id"]["variables"]
+            .get("LOG_LEVEL")
+            .is_none()
+    );
+    assert_eq!(merged["services"]["worker-id"]["deploy"]["numReplicas"], 1);
 }

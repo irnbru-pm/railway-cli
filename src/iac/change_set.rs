@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -333,9 +333,23 @@ pub fn diff_graphs_following(
         } else {
             diff_top_level_field(previous, resource, "config", &mut changes);
         }
-        diff_volume_attachments(previous, resource, &mut changes);
+        diff_volume_attachments(previous, resource, &mut changes, &mut diagnostics);
     }
 
+    let current_paired: HashMap<String, (String, String)> = options
+        .current
+        .resources
+        .iter()
+        .map(|resource| {
+            (
+                resource_addr(resource),
+                (
+                    paired_address(resource, &desired_by),
+                    resource_type(resource).to_string(),
+                ),
+            )
+        })
+        .collect();
     for resource in &options.current.resources {
         let address = paired_address(resource, &desired_by);
         if desired_by.contains_key(&address) {
@@ -347,19 +361,42 @@ pub fn diff_graphs_following(
             continue;
         }
         if resource_type(resource) == "volume" {
-            let mounted = options.current.edges.iter().any(|edge| {
-                edge.kind == "mount" && edge.to == address && desired_by.contains_key(&edge.from)
-            });
-            if mounted {
-                diagnostics.push(Diagnostic {
-                    severity: "warning".into(),
-                    path: format!("resources.{address}"),
-                    message: format!(
-                        "Volume {} exists on Railway but is not declared in the config. Volumes are never deleted by config apply; delete it from the dashboard if that is intended.",
-                        resource_name(resource)
-                    ),
-                });
+            let declared_mounter = options
+                .current
+                .edges
+                .iter()
+                .filter(|edge| edge.kind == "mount" && edge.to == address)
+                .filter_map(|edge| current_paired.get(&edge.from))
+                .find(|(paired, _)| desired_by.contains_key(paired));
+            match declared_mounter {
+                // A declared database owns its volume through its `volume` option.
+                Some((_, kind)) if kind == "database" => continue,
+                Some((paired, _)) => {
+                    diagnostics.push(Diagnostic {
+                        severity: "warning".into(),
+                        path: format!("resources.{address}"),
+                        message: format!(
+                            "Volume {} is mounted by {} but not declared in the config. It is kept while mounted; declare it with volume() to manage it, or remove the mount to delete it.",
+                            resource_name(resource),
+                            paired
+                        ),
+                    });
+                    continue;
+                }
+                None => {}
             }
+        }
+        // The API has no bucket delete, so Backboard drops this change and the
+        // apply still succeeds. Warn instead of planning a delete that never happens.
+        if resource_type(resource) == "bucket" {
+            diagnostics.push(Diagnostic {
+                severity: "warning".into(),
+                path: format!("resources.{address}"),
+                message: format!(
+                    "Bucket {} exists on Railway but is not declared in the config. Buckets are never deleted by config apply; delete it from the dashboard if that is intended.",
+                    resource_name(resource)
+                ),
+            });
             continue;
         }
         changes.push(json!({
@@ -410,6 +447,78 @@ fn change_set_result(
         partial: partial.map(str::to_string),
         declared,
         telemetry: None,
+    }
+}
+
+fn change_target(change: &Value) -> Option<String> {
+    let address = field_str(change, "address")?;
+    match field_str(change, "variable") {
+        Some(variable) => Some(format!("{address}.variables.{variable}")),
+        None => field_str(change, "field").map(|field| format!("{address}.{field}")),
+    }
+}
+
+/// Changes from a diff against live + staged state that land on entries the
+/// staged patch holds, so apply replaces stale staged values with the file's.
+pub fn staged_overrides(
+    staged_diff: &ChangeSet,
+    touched: &std::collections::HashMap<String, HashSet<String>>,
+    current: &RailwayGraph,
+) -> Vec<Value> {
+    staged_diff
+        .changes
+        .iter()
+        .filter_map(|change| {
+            let kind = field_str(change, "kind")?;
+            if !matches!(kind, "variable.set" | "variable.delete" | "resource.update") {
+                return None;
+            }
+            let (_, name) = field_str(change, "address")?.split_once('.')?;
+            let live = current.resources.iter().find(|resource| {
+                matches!(resource_type(resource), "service" | "database")
+                    && resource_name(resource) == name
+            })?;
+            let variable = field_str(change, "variable");
+            let entry = match variable {
+                Some(variable) => format!("variables.{variable}"),
+                None => field_str(change, "field")?.to_string(),
+            };
+            if !touched.get(name)?.contains(&entry) {
+                return None;
+            }
+            let mut change = change.clone();
+            let staged_only = variable.is_some_and(|variable| {
+                live.get("variables")
+                    .and_then(|variables| variables.get(variable))
+                    .is_none()
+            });
+            if kind == "variable.delete" && staged_only {
+                change["severity"] = json!("safe");
+                change["summary"] = json!(format!(
+                    "Drop staged variable {name}.{}",
+                    variable.unwrap_or_default()
+                ));
+            } else {
+                let summary = field_str(&change, "summary")
+                    .unwrap_or("Change")
+                    .to_string();
+                change["summary"] = json!(format!("{summary} (replaces staged change)"));
+            }
+            Some(change)
+        })
+        .collect()
+}
+
+/// Add staged overrides the plain diff (or the server preview) left out.
+pub fn add_staged_overrides(changes: &mut Vec<Value>, overrides: &[Value]) {
+    for change in overrides {
+        let target = change_target(change);
+        if !changes
+            .iter()
+            .any(|existing| change_target(existing) == target)
+        {
+            changes.push(change.clone());
+        }
     }
 }
 
@@ -873,8 +982,8 @@ fn diff_variables(
                 "{}.{} ({} → {})",
                 resource_name(resource),
                 key,
-                format_variable_diff_value(current, resources_by_address, reveal_values),
-                format_variable_diff_value(Some(value), resources_by_address, reveal_values)
+                format_variable_diff_value(current, resources_by_address, reveal_values, false),
+                format_variable_diff_value(Some(value), resources_by_address, reveal_values, true)
             )],
             "severity": "safe",
             "deployEffect": "deploy",
@@ -1048,8 +1157,9 @@ fn diagnose_unsupported_custom_domains(
         return;
     };
     let existing = existing_domains.and_then(Value::as_object);
-    for domain in desired.keys() {
-        if existing.is_some_and(|map| map.contains_key(domain)) {
+    for (domain, config) in desired {
+        // A null entry asks for the domain to be absent, not registered.
+        if config.is_null() || existing.is_some_and(|map| map.contains_key(domain)) {
             continue;
         }
         diagnostics.push(Diagnostic {
@@ -1062,33 +1172,34 @@ fn diagnose_unsupported_custom_domains(
     }
 }
 
-fn diff_volume_attachments(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
+fn diff_volume_attachments(
+    previous: &Value,
+    resource: &Value,
+    changes: &mut Vec<Value>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     if resource_type(resource) == "database" {
         return;
     }
     let before = previous.get("volumeAttachments");
     let after = resource.get("volumeAttachments");
-    let normalized_before = normalize_for_diff("volumeAttachments", before.unwrap_or(&Value::Null));
-    let normalized_after = normalize_for_diff("volumeAttachments", after.unwrap_or(&Value::Null));
+    reject_backup_schedule_removal(resource, before, after, diagnostics);
+    let (before, after) = align_backup_schedules(before, after);
+    let normalized_before = normalize_for_diff("volumeAttachments", &before);
+    let normalized_after = normalize_for_diff("volumeAttachments", &after);
     if stable_stringify(&normalized_before) == stable_stringify(&normalized_after) {
         return;
     }
-    let destructive = before
-        .and_then(Value::as_object)
-        .map(|before| {
-            let after = after
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            before.keys().any(|key| !after.contains_key(key))
-        })
-        .unwrap_or(false);
+    let destructive = before.as_object().is_some_and(|before| {
+        let after = after.as_object().cloned().unwrap_or_default();
+        before.keys().any(|key| !after.contains_key(key))
+    });
     let details = changed_leaf_paths(&normalized_before, &normalized_after, "volumeAttachments");
     changes.push(update(
         &resource_addr(resource),
         "volumeAttachments",
-        before.cloned().unwrap_or(Value::Null),
-        after.cloned().unwrap_or(Value::Null),
+        before,
+        after,
         summary_for_field(
             resource,
             "volumeAttachments",
@@ -1098,6 +1209,75 @@ fn diff_volume_attachments(previous: &Value, resource: &Value, changes: &mut Vec
         Some(details),
         if destructive { "destructive" } else { "safe" },
     ));
+}
+
+fn align_backup_schedules(before: Option<&Value>, after: Option<&Value>) -> (Value, Value) {
+    let mut before = before.cloned().unwrap_or(Value::Null);
+    let after = after.cloned().unwrap_or(Value::Null);
+    let Some(after_map) = after.as_object() else {
+        return (before, after);
+    };
+    let Some(before_map) = before.as_object_mut() else {
+        return (before, after);
+    };
+    for (name, attachment) in before_map.iter_mut() {
+        let desired = after_map.get(name);
+        let desired_schedules = desired.and_then(|attachment| attachment.get("backupSchedules"));
+        if desired_schedules.is_none() {
+            if let Some(obj) = attachment.as_object_mut() {
+                obj.remove("backupSchedules");
+            }
+        }
+    }
+    (before, after)
+}
+
+fn reject_backup_schedule_removal(
+    resource: &Value,
+    before: Option<&Value>,
+    after: Option<&Value>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(before_map) = before.and_then(Value::as_object) else {
+        return;
+    };
+    let after_map = after.and_then(Value::as_object);
+    for (name, attachment) in before_map {
+        let live = schedule_kinds(attachment.get("backupSchedules"));
+        if live.is_empty() {
+            continue;
+        }
+        let desired = after_map
+            .and_then(|map| map.get(name))
+            .and_then(|attachment| attachment.get("backupSchedules"));
+        let Some(desired) = desired else {
+            continue;
+        };
+        let wanted = schedule_kinds(Some(desired));
+        if live.iter().any(|kind| !wanted.contains(kind)) || desired.is_null() {
+            diagnostics.push(Diagnostic {
+                severity: "error".into(),
+                path: format!(
+                    "resources.{}.volumeAttachments.{name}.backupSchedules",
+                    resource_addr(resource)
+                ),
+                message: "Removing a backup schedule is not supported yet. Keep the live schedules in the file, or remove them in the dashboard.".into(),
+            });
+        }
+    }
+}
+
+fn schedule_kinds(schedules: Option<&Value>) -> Vec<String> {
+    let Some(items) = schedules.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut kinds: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    kinds
 }
 
 enum CreateBranch {
@@ -1296,16 +1476,27 @@ pub fn preserve_resolved_create_branches(local: &[Value], previewed: &mut [Value
     }
 }
 
+/// "Omit `source` when `.railway/railway.ts` should manage service settings but
+/// not declare a GitHub repository or Docker image." The live source stays.
+fn leaves_source_unmanaged(resource: &Value) -> bool {
+    resource_type(resource) == "service"
+        && resource.get("source").is_none()
+        && !is_function_resource(resource)
+}
+
 fn diff_top_level_field(
     previous: &Value,
     resource: &Value,
     field_name: &str,
     changes: &mut Vec<Value>,
 ) {
+    if field_name == "source" && leaves_source_unmanaged(resource) {
+        return;
+    }
     let mut before = previous.get(field_name).cloned().unwrap_or(Value::Null);
     let mut after = resource.get(field_name).cloned().unwrap_or(Value::Null);
     if field_name == "build" {
-        (before, after) = align_build_command(&before, &after);
+        (before, after) = align_build_fields(&before, &after);
     }
     if field_name == "source"
         && resource_type(previous) == "database"
@@ -1355,9 +1546,9 @@ fn diff_service_deploy(
 ) {
     let desired_deploy =
         service_deploy_with_current_region(previous.get("deploy"), resource.get("deploy"));
-    let switching_away_from_image =
-        field_str(previous.get("source").unwrap_or(&Value::Null), "type") == Some("image")
-            && field_str(resource.get("source").unwrap_or(&Value::Null), "type") != Some("image");
+    let switching_away_from_image = !leaves_source_unmanaged(resource)
+        && field_str(previous.get("source").unwrap_or(&Value::Null), "type") == Some("image")
+        && field_str(resource.get("source").unwrap_or(&Value::Null), "type") != Some("image");
     let (before, after) = if switching_away_from_image
         && previous
             .get("deploy")
@@ -1382,8 +1573,36 @@ fn diff_service_deploy(
         )
     };
     let (before, after) = align_limit_override(&before, &after);
-    let normalized_before = normalize_for_diff("deploy", &before);
-    let normalized_after = normalize_for_diff("deploy", &after);
+    let mut normalized_before = normalize_for_diff("deploy", &before);
+    let mut normalized_after = normalize_for_diff("deploy", &after);
+    // When both sides set regions, compare them even for a single replica.
+    let regions = |deploy: &Value| {
+        deploy
+            .get("multiRegionConfig")
+            .map(|value| {
+                let mut regions = normalize_multi_region_config(value);
+                if let Some(regions) = regions.as_object_mut() {
+                    for config in regions.values_mut().filter_map(Value::as_object_mut) {
+                        if config.get("stackerAssignment").is_some_and(Value::is_null) {
+                            config.remove("stackerAssignment");
+                        }
+                    }
+                }
+                regions
+            })
+            .filter(|value| value.as_object().is_some_and(|obj| !obj.is_empty()))
+    };
+    if let (Some(before_regions), Some(after_regions)) = (regions(&before), regions(&after)) {
+        for (deploy, regions) in [
+            (&mut normalized_before, before_regions),
+            (&mut normalized_after, after_regions),
+        ] {
+            if deploy.is_null() {
+                *deploy = json!({});
+            }
+            deploy["multiRegionConfig"] = regions;
+        }
+    }
     if stable_stringify(&normalized_before) == stable_stringify(&normalized_after) {
         return;
     }
@@ -1769,24 +1988,28 @@ fn omitted_value(value: &Value) -> String {
     }
 }
 
-/// `buildCommand: null` or `""` clears. Omitting the key keeps the live command.
-fn align_build_command(before: &Value, after: &Value) -> (Value, Value) {
-    let explicit_clear = after.as_object().is_some_and(|build| {
-        build
-            .get("buildCommand")
-            .is_some_and(|command| command.is_null() || command.as_str() == Some(""))
-    });
-    if explicit_clear {
-        let mut after = after.clone();
-        if let Some(build) = after.as_object_mut() {
-            build.insert("buildCommand".into(), Value::Null);
+/// Build fields Railway clears on an explicit `null`.
+const CLEARABLE_BUILD_FIELDS: &[&str] = &["buildCommand", "builder", "dockerfilePath"];
+
+/// `null` (or `""` for `buildCommand`) clears. Omitting the key keeps the live value.
+fn align_build_fields(before: &Value, after: &Value) -> (Value, Value) {
+    let mut after = after.clone();
+    if let Some(command) = after.get_mut("buildCommand") {
+        if command.as_str() == Some("") {
+            *command = Value::Null;
         }
-        return (before.clone(), after);
     }
-    (
-        drop_unauthored_platform_fields(before, after, &["buildCommand"]),
-        after.clone(),
-    )
+    let desired = after.as_object().cloned().unwrap_or_default();
+    let mut before = before.clone();
+    if let Some(live) = before.as_object_mut() {
+        live.retain(|key, _| {
+            !CLEARABLE_BUILD_FIELDS.contains(&key.as_str()) || desired.contains_key(key)
+        });
+        if live.is_empty() {
+            before = Value::Null;
+        }
+    }
+    (before, after)
 }
 
 const LIMIT_DISPLAY_FIELDS: &[&str] = &["cpuDescription", "memoryDescription", "diskDescription"];
@@ -2199,10 +2422,14 @@ fn format_variable_diff_value(
     value: Option<&Value>,
     resources_by_address: &Map<String, Value>,
     reveal_values: bool,
+    is_desired: bool,
 ) -> String {
     let Some(value) = value else {
         return "unset".to_string();
     };
+    if is_unknown_current_variable(Some(value)) && !is_desired {
+        return REDACTED_VARIABLE_VALUE.into();
+    }
     match field_str(value, "type") {
         Some("preserve") => "preserve()".into(),
         Some("reference") => {
@@ -2214,6 +2441,13 @@ fn format_variable_diff_value(
             format!("{name}.{}", field_str(value, "output").unwrap_or(""))
         }
         Some("sharedReference") => format!("shared.{}", field_str(value, "name").unwrap_or("")),
+        // References carry no secret, so show them even when values are hidden.
+        Some("literal")
+            if value.get("generator").is_none_or(Value::is_null)
+                && field_str(value, "value").is_some_and(super::graph::is_reference_only) =>
+        {
+            format_diff_value(value.get("value").unwrap_or(&Value::Null))
+        }
         _ if !reveal_values => REDACTED_VARIABLE_VALUE.into(),
         Some("literal") => format_diff_value(value.get("value").unwrap_or(&Value::Null)),
         _ => format_diff_value(&normalize_variable_for_diff(
@@ -2246,7 +2480,7 @@ fn normalize_variable_for_diff(
         .unwrap_or_else(|| resource.split('.').nth(1).unwrap_or(resource));
     json!({
         "type": "literal",
-        "value": format!("${{{{{}.{}}}}}", name, field_str(value, "output").unwrap_or("")),
+        "value": super::graph::reference_tag(name, field_str(value, "output").unwrap_or("")),
     })
 }
 
@@ -2351,6 +2585,7 @@ fn generated_secret_is_unchanged(current: Option<&Value>, desired: &Value) -> bo
     let Some(current) = current else {
         return false;
     };
+    let (current, desired) = (unwrap_raw_variable(current), unwrap_raw_variable(desired));
     let Some(desired_gen) = generator_text(desired).filter(|text| is_secret_generator(text)) else {
         return false;
     };
@@ -2365,6 +2600,14 @@ fn generated_secret_is_unchanged(current: Option<&Value>, desired: &Value) -> bo
         }
         None => !rotate_requested,
         Some(_) => false,
+    }
+}
+
+// The SDK sends object variables as `{ type: "raw", value: { generator, ... } }`.
+fn unwrap_raw_variable(value: &Value) -> &Value {
+    match value.get("value") {
+        Some(inner) if field_str(value, "type") == Some("raw") && inner.is_object() => inner,
+        _ => value,
     }
 }
 
@@ -2466,12 +2709,9 @@ fn normalize_for_diff(field_name: &str, value: &Value) -> Value {
         if copy.get("buildEnvironment") == Some(&json!("V3")) {
             copy.remove("buildEnvironment");
         }
-        // Absent, "", and null are the same cleared command. Keeping null
-        // would plan the clear again after it had already landed.
-        if copy
-            .get("buildCommand")
-            .is_some_and(|command| command.is_null() || command.as_str() == Some(""))
-        {
+        // Absent, "", and null are the same cleared value.
+        copy.retain(|_, child| !child.is_null());
+        if copy.get("buildCommand") == Some(&json!("")) {
             copy.remove("buildCommand");
         }
         if copy.get("dockerfilePath") == Some(&json!("Dockerfile")) {

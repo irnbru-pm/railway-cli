@@ -64,6 +64,10 @@ struct SharedArgs {
     #[clap(long, value_name = "name|id")]
     environment: Option<String>,
 
+    /// Project name or ID. Defaults to the linked project. A pin in the file still wins.
+    #[clap(long, value_name = "name|id")]
+    project: Option<String>,
+
     /// Output raw runner JSON.
     #[clap(long)]
     json: bool,
@@ -172,9 +176,18 @@ fn resolve_variables_mode(flag: Option<VariablesMode>, interactive: bool) -> Res
     )
 }
 
-fn reject_unmanaged_include(mode: VariablesMode, include_variables: bool) -> Result<()> {
-    if include_variables && !mode.managed() {
-        bail!("--include-variables cannot be used with --variables=unmanaged.");
+fn reject_unmanaged_include(mode: VariablesMode, values: PulledValues) -> Result<()> {
+    if mode.managed() {
+        return Ok(());
+    }
+    match values {
+        PulledValues::All => {
+            bail!("--include-variables cannot be used with --variables=unmanaged.")
+        }
+        PulledValues::References => {
+            bail!("--include-references cannot be used with --variables=unmanaged.")
+        }
+        PulledValues::Masked => {}
     }
     Ok(())
 }
@@ -211,6 +224,14 @@ struct PullArgs {
     #[clap(long, value_name = "name|id")]
     environment: Option<String>,
 
+    /// Project name or ID. Defaults to the linked project.
+    #[clap(long, value_name = "name|id")]
+    project: Option<String>,
+
+    /// Write the project UUID into the file so a later plan refuses another link.
+    #[clap(long)]
+    pin: bool,
+
     /// Output raw imported graph JSON instead of writing files.
     #[clap(long)]
     json: bool,
@@ -226,6 +247,10 @@ struct PullArgs {
     /// Decrypt and inline non-sealed variable values into the authoring file.
     #[clap(long)]
     include_variables: bool,
+
+    /// Inline variables whose value is only Railway references (`${{...}}`); every other value stays preserve().
+    #[clap(long, conflicts_with = "include_variables")]
+    include_references: bool,
 
     /// Ask an agent to turn imported state into idiomatic authoring code.
     #[clap(long)]
@@ -418,8 +443,10 @@ async fn init_config(args: InitArgs) -> Result<()> {
                 args.force,
                 None,
                 true,
-                false,
+                PulledValues::Masked,
                 None,
+                None,
+                false,
                 mode.managed(),
             )
             .await?;
@@ -528,7 +555,12 @@ async fn pull_config(args: PullArgs) -> Result<()> {
     let railway_file = authoring_file_for_write(&cwd)?;
     let lang = AuthoringLang::from_path(&railway_file).unwrap_or(AuthoringLang::TypeScript);
     let relative_file = format!(".railway/{}", lang.file_name());
-    let readme_file = cwd.join(".railway").join("README.md");
+    // Assets go next to the authoring file, which may be in an ancestor's .railway.
+    let railway_dir = railway_file
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cwd.join(".railway"));
+    let readme_file = railway_dir.join("README.md");
 
     let mode = if args.json {
         args.variables
@@ -538,8 +570,9 @@ async fn pull_config(args: PullArgs) -> Result<()> {
             session_is_interactive(),
         )?)
     };
+    let values = PulledValues::from_flags(args.include_variables, args.include_references);
     if let Some(mode) = mode {
-        reject_unmanaged_include(mode, args.include_variables)?;
+        reject_unmanaged_include(mode, values)?;
     }
     if args.include_variables {
         eprintln!(
@@ -549,8 +582,9 @@ async fn pull_config(args: PullArgs) -> Result<()> {
     }
 
     if args.json {
-        let graph =
-            load_current_graph(args.runner, args.include_variables, args.environment).await?;
+        let graph = load_pulled_import(args.runner, values, args.environment, args.project)
+            .await?
+            .graph;
         println!("{}", serde_json::to_string_pretty(&graph)?);
         return Ok(());
     }
@@ -562,13 +596,15 @@ async fn pull_config(args: PullArgs) -> Result<()> {
         args.force,
         args.runner,
         !args.omit_preserved_variables,
-        args.include_variables,
+        values,
         args.environment,
+        args.project,
+        args.pin,
         mode.managed(),
     )
     .await?;
     let wrote_readme = write_asset_if_missing(&readme_file, &iac_readme(lang))?;
-    write_language_support_files(lang, cwd.join(".railway").as_path())?;
+    write_language_support_files(lang, railway_dir.as_path())?;
 
     println!("{}", "Railway configuration imported".green().bold());
     println!(
@@ -626,12 +662,24 @@ async fn write_pulled_config(
     force: bool,
     runner: Option<String>,
     preserve_variables: bool,
-    include_variables: bool,
+    values: PulledValues,
     environment: Option<String>,
+    project: Option<String>,
+    pin: bool,
     variables_managed: bool,
 ) -> Result<WrittenFunctionSources> {
-    let imported = load_current_import(runner, include_variables, environment).await?;
+    let imported = load_pulled_import(runner, values, environment, project).await?;
     let lang = AuthoringLang::from_path(path).unwrap_or(AuthoringLang::TypeScript);
+    let project_id = if pin {
+        Some(
+            imported
+                .project_id
+                .as_deref()
+                .context("Railway did not return a project id to pin")?,
+        )
+    } else {
+        None
+    };
     write_new(
         path,
         &render_graph_as_railway_following(
@@ -640,6 +688,7 @@ async fn write_pulled_config(
             lang,
             variables_managed,
             imported.pr_repo.as_deref(),
+            project_id,
         ),
         force,
     )?;
@@ -689,25 +738,102 @@ fn stale_function_sources(functions_dir: &Path, written: &[PathBuf]) -> Vec<Path
     stale
 }
 
+/// Which variable values `config pull` writes; anything not written is preserve().
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PulledValues {
+    Masked,
+    References,
+    All,
+}
+
+impl PulledValues {
+    fn from_flags(include_variables: bool, include_references: bool) -> Self {
+        match (include_variables, include_references) {
+            (true, _) => Self::All,
+            (false, true) => Self::References,
+            (false, false) => Self::Masked,
+        }
+    }
+}
+
+async fn load_pulled_import(
+    runner: Option<String>,
+    values: PulledValues,
+    environment: Option<String>,
+    project: Option<String>,
+) -> Result<CurrentImport> {
+    let decrypt = values != PulledValues::Masked;
+    let mut imported = load_current_import(runner, decrypt, environment, project).await?;
+    if values == PulledValues::References {
+        keep_only_reference_variables(&mut imported.graph);
+    }
+    Ok(imported)
+}
+
+/// Downgrades every variable whose value is not made only of references to preserve().
+fn keep_only_reference_variables(graph: &mut runner::DesiredGraph) {
+    for variables in graph
+        .resources
+        .iter_mut()
+        .filter_map(|resource| resource.variables.as_mut())
+    {
+        for value in variables.values_mut() {
+            if is_reference_variable(value) {
+                continue;
+            }
+            let generator = value
+                .get("generator")
+                .filter(|generator| !generator.is_null())
+                .cloned();
+            *value = serde_json::json!({ "type": "preserve" });
+            if let Some(generator) = generator {
+                value["generator"] = generator;
+            }
+        }
+    }
+}
+
+fn is_reference_variable(value: &serde_json::Value) -> bool {
+    let generated = value
+        .get("generator")
+        .is_some_and(|generator| !generator.is_null());
+    match value.get("type").and_then(|kind| kind.as_str()) {
+        Some("reference" | "sharedReference") => !generated,
+        Some("literal") => {
+            !generated
+                && value
+                    .get("value")
+                    .and_then(|text| text.as_str())
+                    .is_some_and(crate::iac::is_reference_only)
+        }
+        _ => false,
+    }
+}
+
 struct CurrentImport {
     graph: runner::DesiredGraph,
     pr_repo: Option<String>,
+    project_id: Option<String>,
 }
 
 async fn load_current_graph(
     runner: Option<String>,
     decrypt_variables: bool,
     environment: Option<String>,
+    project: Option<String>,
 ) -> Result<runner::DesiredGraph> {
-    Ok(load_current_import(runner, decrypt_variables, environment)
-        .await?
-        .graph)
+    Ok(
+        load_current_import(runner, decrypt_variables, environment, project)
+            .await?
+            .graph,
+    )
 }
 
 async fn load_current_import(
     runner: Option<String>,
     decrypt_variables: bool,
     environment: Option<String>,
+    project: Option<String>,
 ) -> Result<CurrentImport> {
     // The native engine's `current` command reads live state and does not
     // evaluate an authoring file. The legacy TypeScript runner still requires
@@ -736,6 +862,7 @@ async fn load_current_import(
         plan: None,
         source_tree: None,
         environment,
+        project,
     };
     let response = runner::run(&args, "current").await?;
     drop(temp_dir);
@@ -760,11 +887,13 @@ async fn load_current_import(
     }
 
     let pr_repo = response.pull_pr_repo().map(str::to_string);
+    let project_id = response.project_id().map(str::to_string);
     Ok(CurrentImport {
         graph: response
             .current_graph
             .context("Railway did not return current project state")?,
         pr_repo,
+        project_id,
     })
 }
 
@@ -793,7 +922,14 @@ fn render_graph_as_railway(
     lang: AuthoringLang,
     variables_managed: bool,
 ) -> String {
-    render_graph_as_railway_following(graph, preserve_variables, lang, variables_managed, None)
+    render_graph_as_railway_following(
+        graph,
+        preserve_variables,
+        lang,
+        variables_managed,
+        None,
+        None,
+    )
 }
 
 fn render_graph_as_railway_following(
@@ -802,6 +938,7 @@ fn render_graph_as_railway_following(
     lang: AuthoringLang,
     variables_managed: bool,
     pr_repo: Option<&str>,
+    project_id: Option<&str>,
 ) -> String {
     let stripped;
     let graph = if variables_managed {
@@ -1118,6 +1255,7 @@ fn render_graph_as_railway_following(
         project_name,
         &top_level_names,
         Some(variables_managed),
+        project_id,
     ));
     out
 }
@@ -1200,17 +1338,35 @@ fn render_project_return(
     project_name: &str,
     resources: &[String],
     variables_managed: Option<bool>,
+    project_id: Option<&str>,
 ) -> String {
     let name = ts_string(project_name);
     let list = list_literal(lang, resources);
+    let id = project_id.map(ts_string);
     let Some(managed) = variables_managed else {
         return match lang {
             AuthoringLang::TypeScript => {
-                format!("\n  return project({name}, {{\n    resources: {list},\n  }});\n}});\n")
+                let id_line = id
+                    .as_ref()
+                    .map(|id| format!("\n    id: {id},"))
+                    .unwrap_or_default();
+                format!(
+                    "\n  return project({name}, {{{id_line}\n    resources: {list},\n  }});\n}});\n"
+                )
             }
-            AuthoringLang::Python => format!("    return project({name}, resources={list})\n"),
+            AuthoringLang::Python => {
+                let id_arg = id
+                    .as_ref()
+                    .map(|id| format!(", id={id}"))
+                    .unwrap_or_default();
+                format!("    return project({name}{id_arg}, resources={list})\n")
+            }
             AuthoringLang::Go => {
-                format!("  return {}({name}, {list})\n}}\n", lang.helper("project"))
+                if let Some(id) = &id {
+                    format!("  return railway.ProjectPinned({name}, {id}, {list})\n}}\n")
+                } else {
+                    format!("  return {}({name}, {list})\n}}\n", lang.helper("project"))
+                }
             }
         };
     };
@@ -1218,12 +1374,24 @@ fn render_project_return(
     let py_bool = if managed { "True" } else { "False" };
     let go_bool = if managed { "true" } else { "false" };
     match lang {
-        AuthoringLang::TypeScript => format!(
-            "\n  return project({name}, {{\n    variables: {{ managed: {ts_bool} }},\n    resources: {list},\n  }});\n}});\n"
-        ),
-        AuthoringLang::Python => format!(
-            "    return project({name}, variables={{\"managed\": {py_bool}}}, resources={list})\n"
-        ),
+        AuthoringLang::TypeScript => {
+            let id_line = id
+                .as_ref()
+                .map(|id| format!("\n    id: {id},"))
+                .unwrap_or_default();
+            format!(
+                "\n  return project({name}, {{{id_line}\n    variables: {{ managed: {ts_bool} }},\n    resources: {list},\n  }});\n}});\n"
+            )
+        }
+        AuthoringLang::Python => {
+            let id_arg = id
+                .as_ref()
+                .map(|id| format!(", id={id}"))
+                .unwrap_or_default();
+            format!(
+                "    return project({name}{id_arg}, variables={{\"managed\": {py_bool}}}, resources={list})\n"
+            )
+        }
         AuthoringLang::Go => format!(
             "  return {}({name}, {list}, railway.ProjectConfig{{\n    Variables: &railway.VariablesPolicy{{Managed: {go_bool}}},\n  }})\n}}\n",
             lang.helper("project")
@@ -1780,16 +1948,36 @@ fn render_volume_attachments(
                 .get("mountPath")
                 .and_then(|value| value.as_str())?;
             let volume_var = resource_names.get(volume)?;
-            Some((mount_path.to_string(), volume_var.clone()))
+            let schedules = attachment
+                .get("backupSchedules")
+                .filter(|value| !value.is_null());
+            Some((
+                mount_path.to_string(),
+                volume_var.clone(),
+                schedules.cloned(),
+            ))
         })
         .collect::<Vec<_>>();
-    rendered.sort();
+    rendered.sort_by(|left, right| left.0.cmp(&right.0));
     if rendered.is_empty() {
         return;
     }
     let inner = rendered
         .iter()
-        .map(|(path, var)| format!("{:?}: {var}", path))
+        .map(|(path, var, schedules)| {
+            if let Some(schedules) = schedules {
+                let schedules = code_value(schedules, lang);
+                match lang {
+                    AuthoringLang::TypeScript => {
+                        format!("{:?}: {{ ...{var}, backupSchedules: {schedules} }}", path)
+                    }
+                    // volume() is an object, not a mapping. Spreading it crashes.
+                    AuthoringLang::Python | AuthoringLang::Go => format!("{:?}: {var}", path),
+                }
+            } else {
+                format!("{:?}: {var}", path)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let value = match lang {
@@ -2390,7 +2578,7 @@ fn railway_stub_with_service(
     };
     let web = service_call(lang, "\"web\"", &body);
     let web_stmt = assign_stmt(lang, "web", &web);
-    let return_stmt = render_project_return(lang, project_name, &["web".to_string()], None);
+    let return_stmt = render_project_return(lang, project_name, &["web".to_string()], None, None);
     let imports = if github_source.is_some() {
         vec!["defineRailway", "github", "project", "service"]
     } else {
@@ -2471,6 +2659,7 @@ async fn run_sync(args: SharedArgs, stage: bool, apply: bool) -> Result<()> {
         plan: args.plan,
         source_tree: args.source_tree,
         environment: args.environment,
+        project: args.project,
     })
     .await
 }
@@ -3140,6 +3329,7 @@ mod tests {
             AuthoringLang::TypeScript,
             true,
             Some("acme/api"),
+            None,
         );
         assert!(rendered.contains("github(\"Acme/API\")"));
         assert!(!rendered.contains("feat/login"));
@@ -3291,15 +3481,122 @@ mod tests {
 
     #[test]
     fn include_variables_conflicts_with_unmanaged() {
-        let error = reject_unmanaged_include(VariablesMode::Unmanaged, true)
+        let error = reject_unmanaged_include(VariablesMode::Unmanaged, PulledValues::All)
             .unwrap_err()
             .to_string();
         assert_eq!(
             error,
             "--include-variables cannot be used with --variables=unmanaged."
         );
-        assert!(reject_unmanaged_include(VariablesMode::Managed, true).is_ok());
-        assert!(reject_unmanaged_include(VariablesMode::Unmanaged, false).is_ok());
+        let error = reject_unmanaged_include(VariablesMode::Unmanaged, PulledValues::References)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "--include-references cannot be used with --variables=unmanaged."
+        );
+        assert!(reject_unmanaged_include(VariablesMode::Managed, PulledValues::All).is_ok());
+        assert!(reject_unmanaged_include(VariablesMode::Managed, PulledValues::References).is_ok());
+        assert!(reject_unmanaged_include(VariablesMode::Unmanaged, PulledValues::Masked).is_ok());
+    }
+
+    #[test]
+    fn include_references_conflicts_with_include_variables() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[clap(flatten)]
+            pull: PullArgs,
+        }
+        assert!(Cli::try_parse_from(["pull", "--include-references"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["pull", "--include-references", "--include-variables"]).is_err()
+        );
+    }
+
+    #[test]
+    fn reference_only_values_are_recognised() {
+        for text in [
+            "${{Postgres.DATABASE_URL}}",
+            "${{shared.API_URL}}",
+            "${{\"api.v2\".PORT}}",
+            " ${{RAILWAY_PRIVATE_DOMAIN}} ",
+            "${{RAILWAY_PRIVATE_DOMAIN}}:${{PORT}}",
+            "postgresql://${{PGUSER}}:${{POSTGRES_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:${{PGPORT}}/${{PGDATABASE}}",
+            "redis://${{Redis.REDISHOST}}",
+        ] {
+            assert!(crate::iac::is_reference_only(text), "{text}");
+        }
+        for text in [
+            "",
+            "production",
+            "postgres://${{X}}:secret@${{Y}}",
+            "${{Postgres.PGHOST}}:5432",
+            "https://${{web.RAILWAY_PUBLIC_DOMAIN}}/v1",
+            "Bearer ${{shared.TOKEN}}",
+            "${{}}",
+            "${{unterminated",
+            "${{X}}$",
+            "secret ://${{X}}",
+        ] {
+            assert!(!crate::iac::is_reference_only(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn include_references_keeps_references_and_preserves_everything_else() {
+        let mut resource = service_resource(json!({ "image": "nginx" }), json!({}));
+        resource.variables = Some(
+            json!({
+                "DATABASE_URL": { "type": "literal", "value": "${{Postgres.DATABASE_URL}}" },
+                "MIXED": { "type": "literal", "value": "postgres://${{Postgres.PGUSER}}:hunter2@${{Postgres.PGHOST}}" },
+                "NODE_ENV": { "type": "literal", "value": "production" },
+                "SESSION_KEY": { "type": "literal", "value": "abc", "generator": "${{secret(32)}}" },
+                "GENERATED_REF": { "type": "literal", "value": "${{X.Y}}", "generator": "${{secret(32)}}" },
+                "SEALED": { "type": "preserve" }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let mut graph = runner::DesiredGraph {
+            project: Some(runner::DesiredProject {
+                name: "demo".into(),
+            }),
+            resources: vec![resource],
+        };
+        keep_only_reference_variables(&mut graph);
+        let variables = graph.resources[0].variables.as_ref().unwrap();
+        assert_eq!(
+            variables["DATABASE_URL"],
+            json!({ "type": "literal", "value": "${{Postgres.DATABASE_URL}}" })
+        );
+        for key in ["MIXED", "NODE_ENV", "SEALED"] {
+            assert_eq!(variables[key], json!({ "type": "preserve" }), "{key}");
+        }
+        for key in ["SESSION_KEY", "GENERATED_REF"] {
+            assert_eq!(
+                variables[key],
+                json!({ "type": "preserve", "generator": "${{secret(32)}}" }),
+                "{key}"
+            );
+        }
+
+        let rendered = render_graph_as_railway(&graph, true, AuthoringLang::TypeScript, true);
+        assert!(
+            rendered.contains("DATABASE_URL: \"${{Postgres.DATABASE_URL}}\""),
+            "{rendered}"
+        );
+        assert!(rendered.contains("MIXED: preserve()"), "{rendered}");
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(!rendered.contains("production"), "{rendered}");
+
+        let mut again = graph.clone();
+        keep_only_reference_variables(&mut again);
+        assert_eq!(
+            serde_json::to_value(&again).unwrap(),
+            serde_json::to_value(&graph).unwrap()
+        );
     }
 
     #[test]

@@ -657,7 +657,7 @@ fn service_to_environment_config(
                 .unwrap_or(&volume_name);
             let mut mount = json!({ "mountPath": attachment.get("mountPath") });
             if let Some(schedules) = attachment.get("backupSchedules") {
-                mount["backupSchedules"] = schedules.clone();
+                mount["backupSchedules"] = sorted_backup_schedules(schedules);
             }
             mounts.insert(volume_id.to_string(), prune_empty(mount));
         }
@@ -725,7 +725,7 @@ fn variable_to_config(value: &Value, resource_names_by_id: &Map<String, Value>) 
                 .and_then(Value::as_str)
                 .unwrap_or(resource);
             let output = field_str(value, "output").unwrap_or("");
-            json!({ "value": format!("${{{{{name}.{output}}}}}") })
+            json!({ "value": super::graph::reference_tag(name, output) })
         }
         _ => {
             let mut copy = value.clone();
@@ -784,6 +784,7 @@ pub fn environment_config_to_graph(
         })
         .collect();
 
+    let mut database_mounts = Vec::new();
     let mut referenced = std::collections::HashSet::new();
     if let Some(services) = config.get("services").and_then(Value::as_object) {
         for service in services.values() {
@@ -920,6 +921,15 @@ pub fn environment_config_to_graph(
                             .and_then(Value::as_str)
                             .unwrap_or(group_id)
                     );
+                }
+                if let Some(mounts) = service.get("volumeMounts").and_then(Value::as_object) {
+                    for (volume_id, mount) in mounts.iter().filter(|(_, mount)| !mount.is_null()) {
+                        database_mounts.push((
+                            resource_addr(&node),
+                            volume_id.clone(),
+                            field_str(mount, "mountPath").map(str::to_string),
+                        ));
+                    }
                 }
                 resources.push(node);
                 continue;
@@ -1076,10 +1086,49 @@ pub fn environment_config_to_graph(
         }
     }
 
-    project_definition_to_graph(&json!({
+    let mut graph = project_definition_to_graph(&json!({
         "name": options.project_name.clone().unwrap_or_else(|| "imported-project".to_string()),
         "resources": resources,
-    }))
+    }));
+    // A database owns the volume it mounts; record that so diffs and pull can see it.
+    for (database, volume_id, mount_path) in database_mounts {
+        let name = options
+            .volume_names_by_id
+            .get(&volume_id)
+            .and_then(Value::as_str)
+            .unwrap_or(&volume_id);
+        let to = resource_address("volume", name);
+        if graph.resources.iter().any(|r| resource_addr(r) == to) {
+            graph.edges.push(Edge {
+                from: database,
+                to,
+                kind: "mount".to_string(),
+                key: mount_path,
+            });
+        }
+    }
+    graph
+}
+
+/// Drop volumes a database mounts: pull renders them as the database's `volume` option.
+pub fn without_database_volumes(mut graph: RailwayGraph) -> RailwayGraph {
+    let databases: std::collections::HashSet<String> = graph
+        .resources
+        .iter()
+        .filter(|r| resource_type(r) == "database")
+        .map(resource_addr)
+        .collect();
+    let owned: std::collections::HashSet<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "mount" && databases.contains(&edge.from))
+        .map(|edge| edge.to.clone())
+        .collect();
+    graph
+        .resources
+        .retain(|r| !owned.contains(&resource_addr(r)));
+    graph.edges.retain(|edge| !owned.contains(&edge.to));
+    graph
 }
 
 /// Import a service's live networking (TCP proxies, domains) as graph state.
@@ -1216,6 +1265,19 @@ fn database_volume_config(service: &Value, volumes: Option<&Value>) -> Value {
     }
 }
 
+fn sorted_backup_schedules(schedules: &Value) -> Value {
+    let Some(items) = schedules.as_array() else {
+        return schedules.clone();
+    };
+    let mut kinds: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    Value::Array(kinds.into_iter().map(Value::String).collect())
+}
+
 fn volume_attachments_from_environment_config(
     volume_mounts: Option<&Value>,
     volume_names_by_id: &Map<String, Value>,
@@ -1235,7 +1297,7 @@ fn volume_attachments_from_environment_config(
             "mountPath": path,
         });
         if let Some(schedules) = mount.get("backupSchedules") {
-            attachment["backupSchedules"] = schedules.clone();
+            attachment["backupSchedules"] = sorted_backup_schedules(schedules);
         }
         attachments.insert(name.to_string(), attachment);
     }
@@ -1244,6 +1306,59 @@ fn volume_attachments_from_environment_config(
     } else {
         Some(Value::Object(attachments))
     }
+}
+
+/// Live config with a staged patch merged in. A null entry removes the key.
+pub fn overlay_staged(config: &Value, patch: &Value) -> Value {
+    match (config, patch) {
+        (Value::Object(base), Value::Object(over)) => {
+            let mut merged = base.clone();
+            for (key, value) in over {
+                if value.is_null() {
+                    merged.remove(key);
+                } else {
+                    let next = merged
+                        .get(key)
+                        .map_or_else(|| value.clone(), |current| overlay_staged(current, value));
+                    merged.insert(key.clone(), next);
+                }
+            }
+            Value::Object(merged)
+        }
+        (_, patch) => patch.clone(),
+    }
+}
+
+/// Fields and variables (`variables.KEY`) a staged patch touches, by service name.
+pub fn staged_entries(
+    patch: &Value,
+    service_names_by_id: &Map<String, Value>,
+) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
+    let mut entries = std::collections::HashMap::new();
+    let Some(services) = patch.get("services").and_then(Value::as_object) else {
+        return entries;
+    };
+    for (service_id, service) in services {
+        let Some(fields) = service.as_object() else {
+            continue;
+        };
+        let name = service_names_by_id
+            .get(service_id)
+            .and_then(Value::as_str)
+            .unwrap_or(service_id)
+            .to_string();
+        let touched: &mut std::collections::HashSet<String> = entries.entry(name).or_default();
+        for (field, value) in fields {
+            if field == "variables" {
+                if let Some(variables) = value.as_object() {
+                    touched.extend(variables.keys().map(|key| format!("variables.{key}")));
+                }
+            } else {
+                touched.insert(field.clone());
+            }
+        }
+    }
+    entries
 }
 
 pub fn compose_patch(current_config: &Value, desired_config: &Value) -> Value {

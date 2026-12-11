@@ -83,6 +83,10 @@ pub struct Args {
     /// Environment name or ID. Defaults to the linked environment.
     #[clap(long, value_name = "name|id")]
     pub(super) environment: Option<String>,
+
+    /// Project name or ID. Defaults to the linked project.
+    #[clap(long, value_name = "name|id")]
+    pub(super) project: Option<String>,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -125,6 +129,13 @@ struct EnvironmentPr {
 }
 
 impl RunnerResponse {
+    pub(super) fn project_id(&self) -> Option<&str> {
+        self.current_environment
+            .as_ref()
+            .and_then(|environment| environment.project_id.as_deref())
+            .filter(|id| !id.is_empty())
+    }
+
     pub(super) fn pull_pr_repo(&self) -> Option<&str> {
         self.current_environment
             .as_ref()?
@@ -219,7 +230,8 @@ struct StagedPatch {
 }
 
 pub(super) async fn run(args: &Args, command: &str) -> Result<RunnerResponse> {
-    let (configs, linked_project, token, auth_type) = ensure_config_context().await?;
+    let (configs, linked_project, token, auth_type) =
+        ensure_config_context(args.project.as_deref()).await?;
     let (response, _) =
         invoke_runner(args, &configs, &linked_project, &token, auth_type, command).await?;
     Ok(response)
@@ -230,7 +242,8 @@ pub(super) async fn run_command(args: Args) -> Result<()> {
         return apply_pinned_plan(&args, path).await;
     }
 
-    let (configs, linked_project, token, auth_type) = ensure_config_context().await?;
+    let (configs, linked_project, token, auth_type) =
+        ensure_config_context(args.project.as_deref()).await?;
     let command = if args.stage {
         "stage"
     } else if args.apply {
@@ -399,12 +412,16 @@ fn guard_destructive_apply(args: &Args, destructive: bool) -> Result<()> {
     Ok(())
 }
 
-async fn ensure_config_context() -> Result<(Configs, LinkedProject, String, &'static str)> {
-    ensure_config_context_with_prompt(std::io::stdout().is_terminal()).await
+async fn ensure_config_context(
+    project: Option<&str>,
+) -> Result<(Configs, LinkedProject, String, &'static str)> {
+    ensure_config_context_with_prompt(std::io::stdout().is_terminal(), project).await
 }
 
+/// `project` is `--project`: with it, an unlinked directory is not an error.
 pub(super) async fn ensure_config_context_with_prompt(
     interactive: bool,
+    project: Option<&str>,
 ) -> Result<(Configs, LinkedProject, String, &'static str)> {
     let configs = Configs::new()?;
     let (token, auth_type) = match get_runner_token(&configs) {
@@ -417,8 +434,18 @@ pub(super) async fn ensure_config_context_with_prompt(
         Err(error) => return Err(error),
     };
 
+    let requested = project.map(str::trim).filter(|value| !value.is_empty());
     let linked_project = match configs.get_linked_project().await {
         Ok(linked_project) => linked_project,
+        // target_linked_project resolves it and requires --environment.
+        Err(_error) if requested.is_some() => LinkedProject {
+            project_path: std::env::current_dir()?.display().to_string(),
+            name: None,
+            project: String::new(),
+            environment: None,
+            environment_name: None,
+            service: None,
+        },
         Err(_error) if interactive => {
             println!();
             println!("{}", "Connect Railway configuration".bold());
@@ -429,6 +456,47 @@ pub(super) async fn ensure_config_context_with_prompt(
     };
 
     Ok((Configs::new()?, linked_project, token, auth_type))
+}
+
+/// `--project` replaces the linked project. A file pin is still checked later.
+/// Switching projects requires `--environment`, because the linked environment
+/// belongs to the old project. A project token cannot leave its project.
+async fn target_linked_project(
+    configs: &Configs,
+    linked: &LinkedProject,
+    requested: Option<&str>,
+    environment_requested: bool,
+    auth_type: &str,
+) -> Result<LinkedProject> {
+    let Some(requested) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(linked.clone());
+    };
+    if auth_type == "project-token" {
+        let name = linked.name.as_deref().unwrap_or("");
+        if requested != linked.project && !requested.eq_ignore_ascii_case(name) {
+            bail!(
+                "A project token cannot target another project. This token is for {}.",
+                linked.name.as_deref().unwrap_or(&linked.project)
+            );
+        }
+        return Ok(linked.clone());
+    }
+    let client = GQLClient::new_authorized(configs)?;
+    let id = crate::controllers::project::resolve_project_id_or_name(&client, configs, requested)
+        .await?;
+    if id == linked.project {
+        return Ok(linked.clone());
+    }
+    if !environment_requested {
+        bail!("--environment is required when --project is not the linked project.");
+    }
+    let project = crate::controllers::project::get_project(&client, configs, id).await?;
+    let mut targeted = linked.clone();
+    targeted.project = project.id;
+    targeted.name = Some(project.name);
+    targeted.environment = None;
+    targeted.environment_name = None;
+    Ok(targeted)
 }
 
 /// `--environment` replaces the linked environment for eval, fetch, and apply.
@@ -531,7 +599,8 @@ async fn apply_pinned_plan(args: &Args, path: &PathBuf) -> Result<()> {
     let plan = crate::iac::saved_plan::read_plan(path)?;
     crate::iac::saved_plan::assert_source_tree(&plan, &cwd)?;
     if let Some(requested) = args.environment.as_deref() {
-        let (configs, linked, _, auth_type) = ensure_config_context().await?;
+        let (configs, linked, _, auth_type) =
+            ensure_config_context(args.project.as_deref()).await?;
         let targeted =
             target_linked_environment(&configs, &linked, Some(requested), auth_type).await?;
         super::environment::ensure_pinned_plan_environment(
@@ -558,7 +627,7 @@ async fn apply_pinned_plan(args: &Args, path: &PathBuf) -> Result<()> {
         println!();
     }
 
-    let (configs, _, _, _) = ensure_config_context().await?;
+    let (configs, _, _, _) = ensure_config_context(args.project.as_deref()).await?;
     let result = crate::iac::saved_plan::apply_saved_plan(&configs, &plan).await?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&result)?);
@@ -583,9 +652,17 @@ async fn invoke_runner(
     auth_type: &str,
     command: &str,
 ) -> Result<(RunnerResponse, Value)> {
-    let linked_project = target_linked_environment(
+    let linked_project = target_linked_project(
         configs,
         linked_project,
+        args.project.as_deref(),
+        args.environment.is_some(),
+        auth_type,
+    )
+    .await?;
+    let linked_project = target_linked_environment(
+        configs,
+        &linked_project,
         args.environment.as_deref(),
         auth_type,
     )
