@@ -9,14 +9,26 @@ pub(crate) mod install;
 mod lifecycle;
 pub(crate) mod params;
 mod proxy;
+mod sandbox_tools;
+#[cfg(not(windows))]
+pub(crate) mod through_dev;
 mod tools;
 use handler::RailwayMcp;
 
 /// Connects AI agents to Railway's MCP server, or installs the MCP config into AI coding tools.
+///
+/// Signed in, it also serves local tools that run commands in, read and edit a sandbox directly (exec-in-sandbox, read-in-sandbox, edit-in-sandbox).
 #[derive(Parser)]
 pub struct Args {
     #[clap(subcommand)]
     command: Option<Commands>,
+
+    /// Carry every message through the local engine of this project directory (`railway stack serve`) instead of
+    /// Railway's MCP server; reads no login. Read from the parsed command by main.rs, before anything else runs
+    #[cfg(not(windows))]
+    #[clap(long, value_name = "DIR", hide = true)]
+    #[allow(dead_code)]
+    engine_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Parser)]

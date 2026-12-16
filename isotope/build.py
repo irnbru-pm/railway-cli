@@ -47,5 +47,16 @@ with tempfile.TemporaryDirectory(dir=output.parent) as temp:
     sign(bundle)
     run('codesign','--verify','--deep','--strict',bundle)
     run(mac/tool, '--version', timeout=30)
+    # The local engine starts another worker without inheriting the broker socket.
+    offline_home = stage / 'offline-home'
+    offline_home.mkdir()
+    offline_env = {'HOME': str(offline_home), 'PATH': '/usr/bin:/bin'}
+    cli_info = json.loads(subprocess.check_output([worker, 'version', '--json'], env=offline_env, timeout=30))
+    engine_info = json.loads(subprocess.check_output([worker, 'stack', 'serve', '--version-json'], env=offline_env, timeout=30))
+    if cli_info['version'] != version.split('-')[0] or cli_info['engine'] != engine_info:
+        raise ValueError('Unexpected offline engine version')
+    whoami = subprocess.run([worker, 'whoami'], env=offline_env, capture_output=True, timeout=30)
+    if whoami.returncode == 0 or b'Missing IrnBru launcher' not in whoami.stderr:
+        raise ValueError('Worker did not require a launcher for whoami')
     run('tar','czf',stage/'artifact.tgz','-C',stage,bundle.name,env=dict(os.environ,COPYFILE_DISABLE='1'))
     (stage/'artifact.tgz').replace(output)
