@@ -220,6 +220,10 @@ pub(super) struct DesiredResource {
     pub(super) group_id: Option<String>,
     pub(super) tracing: Option<Value>,
     pub(super) cdn: Option<Value>,
+    #[serde(default)]
+    pub(super) image: Option<String>,
+    #[serde(default)]
+    pub(super) cluster_role: Option<String>,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -1030,7 +1034,8 @@ pub(super) fn print_response_with_options_and_next(
     for diagnostic in &response.diagnostics {
         let text = diagnostic_line(diagnostic);
         if diagnostic.severity == "error" {
-            println!("{} {}", "Error".red().bold(), text.red());
+            // stderr, so scripts that capture it keep the reason.
+            eprintln!("{} {}", "Error".red().bold(), text.red());
         } else {
             println!("{} {}", "Warning".yellow().bold(), text.yellow());
         }
