@@ -223,6 +223,8 @@ pub struct ComposeService {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_search: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_hosts: Option<Vec<String>>,
 }
 
@@ -1067,11 +1069,18 @@ fn restart_by_label(services: &mut IndexMap<String, ComposeService>) {
     }
 }
 
-/// The container network's own DNS servers and extra hosts, given to every container.
+/// The container network's own DNS servers and extra hosts, given to every container, and no search domains.
+///
+/// With the machine's search domains (`railway.internal` on Railway), a name Docker's resolver does not hold, such as
+/// a service whose container is stopped, is asked again as `<name>.railway.internal` and answered by the environment's
+/// own service. `.` is Docker's way of saying none.
 fn with_network_options(
     services: &mut IndexMap<String, ComposeService>,
     options: &ContainerNetwork,
 ) {
+    for service in services.values_mut() {
+        service.dns_search = Some(vec![".".into()]);
+    }
     if let Some(dns) = options.dns.as_ref().filter(|d| !d.is_empty()) {
         for service in services.values_mut() {
             service.dns = Some(dns.clone());
@@ -1287,6 +1296,11 @@ fn caddyfile_of(plan: &LocalPlan, token: Option<&str>, hold: Option<u32>) -> Str
         .map(String::from)
         .to_vec();
     let router = &plan.router;
+    let canvas_sites: Vec<String> = router
+        .canvas_sites
+        .iter()
+        .map(|site| format!("http://{}:{}", site.host, site.listen))
+        .collect();
     for route in &router.routes {
         let proxy: Vec<String> = vec![
             "\t\tdynamic a {".into(),
@@ -1361,17 +1375,15 @@ fn caddyfile_of(plan: &LocalPlan, token: Option<&str>, hold: Option<u32>) -> Str
             lines.extend(fail_open(&proxy));
             lines.push("}".into());
             lines.push(String::new());
-            lines.extend(held_site(
-                &format!(
-                    "http://{}:{}",
-                    local_hold_host(&route.upstream),
-                    router.port
-                ),
-                &route.upstream,
-                &proxy,
-                hold,
-                &others,
-            ));
+            let local = format!(
+                "http://{}:{}",
+                local_hold_host(&route.upstream),
+                router.port
+            );
+            // A service keyed like the project's slug would claim the canvas's `<slug>.localhost`; the canvas keeps it.
+            if !canvas_sites.contains(&local) {
+                lines.extend(held_site(&local, &route.upstream, &proxy, hold, &others));
+            }
             continue;
         }
         if let (Some(hold), false) = (hold, route.external) {
@@ -1389,13 +1401,7 @@ fn caddyfile_of(plan: &LocalPlan, token: Option<&str>, hold: Option<u32>) -> Str
         lines.push("}".into());
         lines.push(String::new());
     }
-    let sites = router
-        .canvas_sites
-        .iter()
-        .map(|site| format!("http://{}:{}", site.host, site.listen))
-        .collect::<Vec<_>>()
-        .join(", ");
-    lines.push(format!("{sites} {{"));
+    lines.push(format!("{} {{", canvas_sites.join(", ")));
     let mut hosts: Vec<String> = Vec::new();
     for site in &router.canvas_sites {
         if !hosts.contains(&site.host) {
@@ -2431,6 +2437,24 @@ mod tests {
         }
     }
 
+    // A stopped service's short name must not resolve through the machine's search domains to the environment's own
+    // service: the router and every other container resolve names on the project's network only.
+    #[test]
+    fn no_container_resolves_through_the_machines_search_domains() {
+        for name in golden_names() {
+            let golden = load(&name);
+            let rendered = render(&golden.plan, &golden.env, &golden.options);
+            assert!(rendered.compose.services.contains_key(ROUTER_KEY), "{name}");
+            for (key, service) in rendered.compose.services.iter() {
+                assert_eq!(
+                    service.dns_search.as_deref(),
+                    Some(&[".".to_string()][..]),
+                    "{name}: {key}"
+                );
+            }
+        }
+    }
+
     // "every command the engine renders is exec'd when it is one simple command …"
     #[test]
     fn exec_form_of_simple_commands_only() {
@@ -3179,6 +3203,55 @@ mod tests {
                 .matches("forward_auth")
                 .count(),
             6
+        );
+    }
+
+    // Caddy refuses a file that declares a site twice, so a service keyed like the project's slug leaves
+    // `<slug>.localhost` to the canvas; every other public service keeps its `<key>.localhost`.
+    #[test]
+    fn a_service_keyed_like_the_project_leaves_its_localhost_to_the_canvas() {
+        let code = |key: &str| serde_json::json!({ "key": key, "name": key, "kind": "code", "image": "x", "replicas": 1, "restart": "no", "privateDomain": format!("{key}.railway.internal") });
+        let route = |key: &str, listen: u32| serde_json::json!({ "domain": "", "upstream": key, "port": 8080, "host": format!("{key}-x.up.example.app"), "listen": listen, "external": true });
+        let plan: LocalPlan = serde_json::from_value(super::hand_plan(serde_json::json!({
+            "slug": "cookie-clicker",
+            "root": "/p",
+            "services": [code("cookie-clicker"), code("api")],
+            "router": {
+                "key": "railway-router",
+                "port": 80,
+                "routes": [route("cookie-clicker", 8101), route("api", 8102)],
+                "canvasUrl": "https://canvas-x.up.example.app",
+                "canvasSites": [
+                    { "host": "cookie-clicker.localhost", "listen": 80, "external": false },
+                    { "host": "canvas-x.up.example.app", "listen": 8104, "external": true }
+                ]
+            }
+        })))
+        .unwrap();
+        let held = caddyfile(&plan, Some("token"), Some(41763));
+        let addresses: Vec<&str> = held
+            .lines()
+            .filter_map(|line| line.strip_suffix(" {"))
+            .filter(|line| !line.starts_with('\t'))
+            .flat_map(|line| line.split(", "))
+            .collect();
+        let mut unique = addresses.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), addresses.len(), "{addresses:?}");
+        for address in [
+            "http://cookie-clicker-x.up.example.app:8101",
+            "http://api-x.up.example.app:8102",
+            "http://api.localhost:80",
+            "http://cookie-clicker.localhost:80",
+            "http://canvas-x.up.example.app:8104",
+        ] {
+            assert!(addresses.contains(&address), "{address} in {addresses:?}");
+        }
+        assert!(
+            held.contains(
+                "http://cookie-clicker.localhost:80, http://canvas-x.up.example.app:8104 {"
+            )
         );
     }
 
