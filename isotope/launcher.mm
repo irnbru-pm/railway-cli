@@ -1,6 +1,6 @@
 #include "IrnBruHelperRequirement.h"
 // The helper authenticates this executable. Only the bundled child inherits
-// the credential socket. The Go worker is never an XPC peer.
+// the credential socket. The Rust worker is never an XPC peer.
 #import <Foundation/Foundation.h>
 #import <mach-o/dyld.h>
 #import <xpc/xpc.h>
@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <vector>
+#include <strings.h>
 
 static bool transfer(int fd, void *ptr, size_t length, bool sending) {
     auto bytes = static_cast<char *>(ptr);
@@ -44,6 +45,13 @@ static NSData *exchange(NSData *payload) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        // The broker has one production login. Never map a different API
+        // host to it by dropping the caller's selection during environment setup.
+        const char *environment = getenv("RAILWAY_ENV");
+        if (environment && strcasecmp(environment, "production") != 0) {
+            fprintf(stderr, "IrnBru Railway supports only the production API. Unset RAILWAY_ENV or set it to production.\n");
+            return 1;
+        }
         struct rlimit core = {0, 0};
         if (setrlimit(RLIMIT_CORE, &core)) return 1;
         char path[PATH_MAX], canonical[PATH_MAX]; uint32_t size = sizeof(path);
@@ -77,14 +85,23 @@ int main(int argc, char **argv) {
         int status = posix_spawn(&child,worker.fileSystemRepresentation,&actions,&attr,const_cast<char **>(args.data()),const_cast<char **>(env.data()));
         posix_spawn_file_actions_destroy(&actions); posix_spawnattr_destroy(&attr); close(pair[1]);
         if (status) { fprintf(stderr,"Could not start the signed CLI worker (%d)\n",status); return 1; }
+        // The worker can load config several times per invocation. After
+        // failure, refuse further requests on this socket without another prompt.
+        bool failed = false;
         uint32_t length;
         while (transfer(pair[0], &length, sizeof(length), false)) { @autoreleasepool {
             size_t count = ntohl(length);
             if (!count || count > 256 * 1024) break;
             NSMutableData *request = [NSMutableData dataWithLength:count];
             if (!transfer(pair[0], request.mutableBytes, count, false)) break;
-            NSData *reply = exchange(request);
+            NSData *reply = failed
+                ? [@"{\"ok\":false,\"error\":\"Credential operation denied.\"}" dataUsingEncoding:NSUTF8StringEncoding]
+                : exchange(request);
             if (!reply) reply = [@"{\"ok\":false,\"error\":\"Install the signed CLI and start the compatible IrnBru helper.\"}" dataUsingEncoding:NSUTF8StringEncoding];
+            if (!failed) {
+                id result = [NSJSONSerialization JSONObjectWithData:reply options:0 error:nil];
+                failed = ![result isKindOfClass:[NSDictionary class]] || ![result[@"ok"] isEqual:@YES];
+            }
             length = htonl((uint32_t)reply.length);
             if (!transfer(pair[0], &length, sizeof(length), true) || !transfer(pair[0], (void *)reply.bytes, reply.length, true)) break;
         }}
