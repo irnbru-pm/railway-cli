@@ -13,6 +13,7 @@ src = Path(__file__).resolve().parent
 tree = src.parent
 output = Path(sys.argv[1]).resolve()
 version = sys.argv[2]
+upstream_version = version.split('+', 1)[0].split('-', 1)[0]
 output.parent.mkdir(parents=True, exist_ok=True)
 identity = 'Developer ID Application: Max Howell (ZU76A67LGU)'
 
@@ -42,7 +43,7 @@ with tempfile.TemporaryDirectory(dir=output.parent) as temp:
     run('clang++','-std=c++17','-fobjc-arc','-framework','Foundation','-framework','Security',
         f'-DTOOL="{tool}"',f'-DBUNDLE="{name}"','-D'+tool.upper(),src/'launcher.mm','-o',mac/tool)
     (contents/'Info.plist').write_bytes(plistlib.dumps(dict(CFBundleIdentifier='dev.mxcl.irnbru.'+tool,
-        CFBundleExecutable=tool,CFBundlePackageType='APPL',CFBundleVersion=version.split('-')[0], CFBundleShortVersionString=version)))
+        CFBundleExecutable=tool,CFBundlePackageType='APPL',CFBundleVersion=upstream_version, CFBundleShortVersionString=version)))
     sign(worker, 'dev.mxcl.irnbru.' + tool + '.worker')
     sign(bundle)
     run('codesign','--verify','--deep','--strict',bundle)
@@ -53,7 +54,7 @@ with tempfile.TemporaryDirectory(dir=output.parent) as temp:
     offline_env = {'HOME': str(offline_home), 'PATH': '/usr/bin:/bin'}
     cli_info = json.loads(subprocess.check_output([worker, 'version', '--json'], env=offline_env, timeout=30))
     engine_info = json.loads(subprocess.check_output([worker, 'stack', 'serve', '--version-json'], env=offline_env, timeout=30))
-    if cli_info['version'] != version.split('-')[0] or cli_info['engine'] != engine_info:
+    if cli_info['version'] != upstream_version or cli_info['engine'] != engine_info:
         raise ValueError('Unexpected offline engine version')
     whoami = subprocess.run([worker, 'whoami'], env=offline_env, capture_output=True, timeout=30)
     if whoami.returncode == 0 or b'Missing IrnBru launcher' not in whoami.stderr:
